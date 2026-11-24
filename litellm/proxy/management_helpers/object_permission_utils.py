@@ -83,8 +83,11 @@ async def attach_object_permission_to_dict(
 
 @dataclass(frozen=True, slots=True)
 class ObjectPermissionUpsert:
+    """record is the full merged row; updates holds only fields sent in this request so locked grant writes do not overwrite concurrent edits."""
+
     object_permission_id: str
     record: dict[str, object]
+    updates: Mapping[str, object] = MappingProxyType({})
 
 
 async def prepare_object_permission_upsert(
@@ -141,7 +144,14 @@ async def prepare_object_permission_upsert(
             else {}
         ),
     }
-    return ObjectPermissionUpsert(object_permission_id=object_permission_id, record=record)
+    updates: Final[Mapping[str, object]] = MappingProxyType(
+        {
+            key: safe_dumps(value) if key == "mcp_tool_permissions" else value
+            for key, value in sent.items()
+            if can_grant_apps or key != "apps"
+        }
+    )
+    return ObjectPermissionUpsert(object_permission_id=object_permission_id, record=record, updates=updates)
 
 
 _DECODED_JSON: Final = TypeAdapter(object)
