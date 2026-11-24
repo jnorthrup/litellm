@@ -9,6 +9,7 @@ from uuid import uuid4
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
+from litellm.models.object_permission import StoredProfileGrantError
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.management_helpers.mcp_auth_profile_grants import GrantError, UnreachableServer, canonicalize_grants
 from litellm.proxy.mcp_server.auth_profiles import InvalidAuthProfiles, parse_auth_profiles
@@ -137,6 +138,8 @@ async def _kept_grants(
     tx: "PrismaTransaction", object_permission_id: str, reachable: Set[str]
 ) -> Mapping[str, str] | UnreachableServer:
     kept: Final = (await stored_grants(tx, (object_permission_id,))).get(object_permission_id, {})
+    if not isinstance(kept, Mapping):
+        return {}
     unreachable: Final = sorted(server for server in kept if server not in reachable)
     return UnreachableServer(unreachable[0]) if unreachable else kept
 
@@ -266,7 +269,7 @@ async def lock_server_unless_granted(
 _STORED_GRANTS_SQL: Final = """
 SELECT object_permission_id, mcp_auth_profiles FROM "LiteLLM_ObjectPermissionTable"
 WHERE object_permission_id = ANY($1::text[])
-  AND jsonb_typeof(mcp_auth_profiles) = 'object' AND mcp_auth_profiles <> '{}'::jsonb
+  AND mcp_auth_profiles IS NOT NULL AND mcp_auth_profiles <> '{}'::jsonb
 """
 
 
@@ -280,16 +283,17 @@ _STORED_GRANT_ROWS: Final = TypeAdapter(tuple[_StoredGrantRow, ...])
 _PROFILE_BY_SERVER: Final = TypeAdapter(Mapping[str, str])
 
 
-def _readable(raw: JsonValue) -> Mapping[str, str] | None:
+def _readable(raw: JsonValue) -> Mapping[str, str] | StoredProfileGrantError:
     try:
         return _PROFILE_BY_SERVER.validate_python(raw, strict=True)
     except ValidationError:
-        return None
+        return StoredProfileGrantError.UNREADABLE
 
 
 async def stored_grants(
     database: RawQueries, object_permission_ids: Iterable[str | None]
-) -> Mapping[str, Mapping[str, str]]:
+) -> Mapping[str, Mapping[str, str] | StoredProfileGrantError]:
+    """Return non-empty stored grants by permission id; malformed JSON returns StoredProfileGrantError.UNREADABLE."""
     wanted: Final = sorted({permission_id for permission_id in object_permission_ids if permission_id})
     if not wanted:
         return MappingProxyType({})
